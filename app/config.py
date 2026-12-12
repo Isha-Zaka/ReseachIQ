@@ -5,6 +5,7 @@ load_dotenv()
 
 MODEL_NAME = os.getenv("MODEL_NAME", "gemini-4-hydrogen")
 RECURSION_LIMIT = 25
+MAX_CONCURRENCY = 3
 
 
 def validate_config():

@@ -1,5 +1,6 @@
 from langgraph.errors import GraphRecursionError
-from app.config import validate_config
+
+from app.config import MAX_CONCURRENCY, validate_config
 from app.graph import build_graph
 
 
@@ -12,17 +13,37 @@ def main():
     try:
         validate_config()
         graph = build_graph()
-        result = graph.invoke({"research_query": research_query})
+        total_tasks = 0
+        completed = set()
 
-        print("\nRESEARCH PLAN\n")
-        for index, task in enumerate(result["research_plan"].tasks, start=1):
-            print(f"{index}. {task.title}")
-            print(f"   Objective: {task.objective}")
-            for question in task.questions:
-                print(f"   - {question}")
+        for update in graph.stream(
+            {"research_query": research_query, "findings": []},
+            config={
+                "recursion_limit": 30,
+                "max_concurrency": MAX_CONCURRENCY,
+            },
+            stream_mode="updates",
+        ):
+            if "planner" in update:
+                plan = update["planner"]["research_plan"]
+                total_tasks = len(plan.tasks)
+                print("\nRESEARCH PLAN\n")
+                for index, task in enumerate(plan.tasks, start=1):
+                    print(f"{index}. {task.title}")
+                print(f"\nDispatching {total_tasks} tasks "
+                      f"(concurrency limit: {MAX_CONCURRENCY})...", flush=True)
 
-        print("\nFINAL RESEARCH REPORT\n")
-        print(result["final_report"])
+            if "worker" in update:
+                for finding in update["worker"]["findings"]:
+                    completed.add(finding.task_id)
+                    print(f"[{len(completed)}/{total_tasks}] "
+                          f"Worker {finding.task_id} returned findings: "
+                          f"{finding.task_title}", flush=True)
+
+            if "synthesize" in update:
+                print("\nFINAL RESEARCH REPORT\n")
+                print(update["synthesize"]["final_report"])
+
     except GraphRecursionError:
         print("Research reached its execution limit before completing.")
     except ValueError as exc:

@@ -16,3 +16,9 @@ class ResearchPlan(BaseModel):
         max_length=5,
         description="Independent tasks covering the research objective",
     )
+
+
+class WorkerFinding(BaseModel):
+    task_id: int
+    task_title: str
+    report: str

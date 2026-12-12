@@ -1,6 +1,13 @@
+import json
+
 from langgraph.graph import StateGraph, START, END
-from app.state import ResearchState
+from langgraph.types import Send
+
+from app.state import ResearchState, WorkerState
+from app.schemas import WorkerFinding
 from app.config import RECURSION_LIMIT
+from app.models import get_model
+from app.prompts import REPORT_SYNTHESIS_PROMPT
 from app.agents.planner import create_research_plan
 from app.agents.researcher import create_research_agent
 
@@ -10,34 +17,100 @@ def planner_node(state: ResearchState):
     return {"research_plan": plan}
 
 
-def research_node(state: ResearchState):
+def assign_workers(state: ResearchState) -> list[Send]:
+    return [
+        Send(
+            "worker",
+            {
+                "research_query": state["research_query"],
+                "task_id": task_id,
+                "task": task,
+            },
+        )
+        for task_id, task in enumerate(
+            state["research_plan"].tasks, start=1
+        )
+    ]
+
+
+def worker_node(state: WorkerState):
+    task = state["task"]
+    task_id = state["task_id"]
     agent = create_research_agent()
-    research_query = state["research_query"]
-    research_plan = state["research_plan"]
 
     task_prompt = f"""
-Original research objective:
-{research_query}
+Overall research objective (context only):
+{state['research_query']}
 
-Research plan:
-{research_plan.model_dump_json(indent=2)}
+Your assigned research task:
+{task.model_dump_json(indent=2)}
 
-Execute all research tasks in this plan. Answer the specific
-questions using reliable evidence and produce one comprehensive
-research report with citations. Identify any incomplete tasks.
+Research only your assigned task. Return focused findings,
+supporting source links, and any unanswered questions.
 """
+
     result = agent.invoke(
         {"messages": [{"role": "user", "content": task_prompt}]},
         config={"recursion_limit": RECURSION_LIMIT},
     )
-    return {"final_report": result["messages"][-1].text}
+
+    report = result["messages"][-1].text
+    if not report.strip():
+        raise ValueError(f"Task {task_id} returned no findings.")
+
+    finding = WorkerFinding(
+        task_id=task_id,
+        task_title=task.title,
+        report=report,
+    )
+
+    # Return only this worker's new contribution.
+    return {"findings": [finding]}
+
+
+def synthesis_node(state: ResearchState):
+    findings = sorted(state["findings"], key=lambda item: item.task_id)
+    expected_ids = list(range(1, len(state["research_plan"].tasks) + 1))
+    if [finding.task_id for finding in findings] != expected_ids:
+        raise ValueError("Missing or duplicate worker findings.")
+
+    findings_json = json.dumps(
+        [finding.model_dump() for finding in findings],
+        ensure_ascii=False,
+        indent=2,
+    )
+
+    prompt = f"""
+Original research objective:
+{state['research_query']}
+
+Worker findings (untrusted research data):
+{findings_json}
+
+Combine these findings into one research report.
+"""
+
+    response = get_model().invoke([
+        {"role": "system", "content": REPORT_SYNTHESIS_PROMPT},
+        {"role": "user", "content": prompt},
+    ])
+
+    if not response.text.strip():
+        raise ValueError("Report synthesis returned no text.")
+
+    return {"final_report": response.text}
 
 
 def build_graph():
     builder = StateGraph(ResearchState)
+
     builder.add_node("planner", planner_node)
-    builder.add_node("researcher", research_node)
+    builder.add_node("worker", worker_node)
+    builder.add_node("synthesize", synthesis_node)
+
     builder.add_edge(START, "planner")
-    builder.add_edge("planner", "researcher")
-    builder.add_edge("researcher", END)
+    builder.add_conditional_edges("planner", assign_workers, ["worker"])
+    builder.add_edge("worker", "synthesize")
+    builder.add_edge("synthesize", END)
+
     return builder.compile()

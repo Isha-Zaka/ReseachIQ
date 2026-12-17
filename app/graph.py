@@ -5,12 +5,14 @@ from langgraph.graph import StateGraph, START, END
 from langgraph.types import Send
 
 from app.state import ResearchState, WorkerState
-from app.schemas import WorkerFinding, VerificationResult
+from app.schemas import WorkerFinding, VerificationResult, WorkerOutput, ReportOutline
+from app.evidence import EvidenceRegistry, validate_worker_output, merge_evidence
+from app.report import render_report
 from app.config import (
     RECURSION_LIMIT, VERIFIER_RECURSION_LIMIT, MAX_REVISION_ROUNDS,
 )
 from app.models import get_model
-from app.prompts import REPORT_SYNTHESIS_PROMPT, REPORT_REVIEW_INSTRUCTIONS
+from app.prompts import OUTLINE_PROMPT
 from app.agents.planner import create_research_plan
 from app.agents.researcher import create_research_agent
 from app.agents.verifier import create_verification_agent
@@ -24,6 +26,7 @@ def planner_node(state: ResearchState):
         "revision_round": 0,
         "dispatched_count": len(plan.tasks),
         "verification_history": [],
+        "review_evidence": [],
     }
 
 
@@ -43,7 +46,8 @@ def assign_workers(state: ResearchState) -> list[Send]:
 def worker_node(state: WorkerState):
     task = state["task"]
     task_id = state["task_id"]
-    agent = create_research_agent()
+    registry = EvidenceRegistry(f"worker-{task_id}")
+    agent = create_research_agent(registry)
 
     task_prompt = f"""
 Overall research objective (context only):
@@ -52,8 +56,8 @@ Overall research objective (context only):
 Your assigned research task:
 {task.model_dump_json(indent=2)}
 
-Research only your assigned task. Return focused findings,
-supporting source links, and any unanswered questions.
+Research only your assigned task. Return structured claims with evidence IDs,
+verbatim supporting quotes, and unanswered questions.
 """
 
     result = agent.invoke(
@@ -61,17 +65,10 @@ supporting source links, and any unanswered questions.
         config={"recursion_limit": RECURSION_LIMIT},
     )
 
-    report = result["messages"][-1].text
-    if not report.strip():
-        raise ValueError(f"Task {task_id} returned no findings.")
-
-    finding = WorkerFinding(
-        task_id=task_id,
-        task_title=task.title,
-        report=report,
-    )
-
-    # Return only this worker's new contribution.
+    output = result.get("structured_response")
+    if not isinstance(output, WorkerOutput):
+        raise ValueError(f"Worker {task_id} returned no structured output.")
+    finding = validate_worker_output(task_id, task.title, output, registry.snapshot())
     return {"findings": [finding]}
 
 
@@ -84,16 +81,25 @@ def checked_findings(state: ResearchState) -> list[WorkerFinding]:
 
 
 def research_context(state: ResearchState) -> str:
+    findings = checked_findings(state)
+    evidence = merge_evidence(findings, state["review_evidence"])
+    # Supply exact claim quotes and evidence metadata; avoid sending all
+    # full retrieved pages to the reviewer at once. It can re-extract pages.
     return json.dumps({
         "research_query": state["research_query"],
         "original_plan": state["research_plan"].model_dump(),
-        "findings": [f.model_dump() for f in checked_findings(state)],
+        "findings": [f.model_dump(exclude={"evidence"}) for f in findings],
+        "evidence_index": [e.model_dump(exclude={"text"}) for e in evidence.values()],
         "previous_reviews": [v.model_dump() for v in state["verification_history"]],
     }, ensure_ascii=False, indent=2)
 
 
 def verification_node(state: ResearchState):
-    agent = create_verification_agent()
+    findings = checked_findings(state)
+    all_evidence = merge_evidence(findings, state["review_evidence"])
+    registry = EvidenceRegistry(f"review-{len(state['verification_history'])+1}",
+                                known_urls=[e.url for e in all_evidence.values()])
+    agent = create_verification_agent(registry)
     result = agent.invoke(
         {"messages": [{"role": "user", "content": research_context(state)}]},
         config={"recursion_limit": VERIFIER_RECURSION_LIMIT},
@@ -101,8 +107,22 @@ def verification_node(state: ResearchState):
     review = result.get("structured_response")
     if not isinstance(review, VerificationResult):
         raise ValueError("Verifier returned no valid structured review.")
+    valid_ids = {c.claim_id for f in findings for c in f.claims}
+    approved = list(dict.fromkeys(cid for cid in review.approved_claim_ids if cid in valid_ids))
+    unknown = set(review.approved_claim_ids) - valid_ids
+    data = review.model_dump()
+    data["approved_claim_ids"] = approved
+    if unknown or (review.verdict == "ready" and not approved):
+        gaps = list(review.gaps)
+        if unknown:
+            gaps.append("Reviewer referenced unknown claim IDs; those IDs were rejected.")
+        if not approved:
+            gaps.append("No approved claims available.")
+        data.update(verdict="incomplete", gaps=gaps, follow_up_tasks=[])
+    review = VerificationResult.model_validate(data)
     return {
-        "verification_history": [*state["verification_history"], review]
+        "verification_history": [*state["verification_history"], review],
+        "review_evidence": [*state["review_evidence"], *registry.snapshot()],
     }
 
 
@@ -126,32 +146,33 @@ def follow_up_node(state: ResearchState):
 
 def synthesis_node(state: ResearchState):
     review = state["verification_history"][-1]
+    findings = checked_findings(state)
+    approved = set(review.approved_claim_ids)
+    claims = [c for f in findings for c in f.claims if c.claim_id in approved]
+    evidence = merge_evidence(findings, state["review_evidence"])
     status = "reviewed" if review.verdict == "ready" else "partial"
-    if status == "reviewed":
-        reason = "Reviewer identified no material unresolved gaps; accuracy is not guaranteed."
-    elif review.verdict == "needs_research":
-        reason = "Maximum follow-up research rounds reached."
+    gaps = list(review.gaps)
+    if review.verdict == "needs_research":
+        gaps.append("Maximum follow-up research rounds reached.")
+    rejected_count = sum(len(f.claims) for f in findings) - len(claims)
+    if rejected_count:
+        gaps.append(f"{rejected_count} candidate claim(s) omitted after review.")
+    if claims:
+        model = get_model().with_structured_output(ReportOutline, method="json_schema")
+        outline = model.invoke([
+            {"role": "system", "content": OUTLINE_PROMPT},
+            {"role": "user", "content": json.dumps({
+                "objective": state["research_query"],
+                "claims": [{"claim_id": c.claim_id, "statement": c.statement} for c in claims],
+            }, ensure_ascii=False)},
+        ])
     else:
-        reason = "Reviewer identified gaps without actionable follow-up tasks."
-
-    response = get_model().invoke([
-        {"role": "system", "content": REPORT_SYNTHESIS_PROMPT + REPORT_REVIEW_INSTRUCTIONS},
-        {"role": "user", "content": (
-            research_context(state) + "\n\nReport status: " + status
-            + "\nStopping reason: " + reason
-            + "\nGenerate a report using the findings and verification history."
-        )},
-    ])
-    if not response.text.strip():
-        raise ValueError("Report synthesis returned no text.")
-
-    # Do not rely on the LLM to disclose that research stopped with gaps.
-    prefix = f"**Research status: {status.upper()}** — {reason}\n\n"
-    if status == "partial":
-        prefix += "**Unresolved research gaps:**\n" + "\n".join(
-            f"- {gap}" for gap in review.gaps
-        ) + "\n\n"
-    return {"final_report": prefix + response.text, "report_status": status}
+        outline = None
+    if not isinstance(outline, ReportOutline):
+        ids = [c.claim_id for c in claims]
+        outline = ReportOutline(summary_claim_ids=ids[:5], ordered_claim_ids=ids)
+    return {"final_report": render_report(claims, evidence, outline, status, gaps),
+            "report_status": status}
 
 
 def build_graph():

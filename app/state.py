@@ -1,7 +1,7 @@
 import operator
 from typing import Annotated, TypedDict
 
-from app.schemas import ResearchPlan, ResearchTask, WorkerFinding, VerificationResult
+from app.schemas import ResearchPlan, ResearchTask, WorkerFinding, VerificationResult, Evidence
 
 
 class ResearchState(TypedDict, total=False):
@@ -12,6 +12,7 @@ class ResearchState(TypedDict, total=False):
     dispatched_count: int
     findings: Annotated[list[WorkerFinding], operator.add]
     verification_history: list[VerificationResult]
+    review_evidence: list[Evidence]
     final_report: str
     report_status: str
 

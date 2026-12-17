@@ -1,6 +1,6 @@
 langchain>=1.0,<2
 langgraph>=1.0,<2
 langchain-google-genai>=4.0,<5
-langchain-tavily
+tavily-python>=0.5,<1
 python-dotenv>=1,<2
 pydantic>=2,<3

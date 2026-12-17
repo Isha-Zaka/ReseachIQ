@@ -20,14 +20,54 @@ class ResearchPlan(BaseModel):
     )
 
 
+class Evidence(BaseModel):
+    evidence_id: str
+    source_id: str
+    url: str
+    title: str
+    text: str
+    kind: Literal["search", "extract"]
+    retrieved_at: str
+    collector: str
+    truncated: bool = False
+
+
+class EvidenceReference(BaseModel):
+    evidence_id: str
+    quote: str = Field(min_length=10, max_length=500)
+
+
+class ClaimDraft(BaseModel):
+    statement: str = Field(min_length=1, max_length=1000)
+    references: list[EvidenceReference] = Field(min_length=1, max_length=5)
+
+
+class WorkerOutput(BaseModel):
+    claims: list[ClaimDraft] = Field(max_length=12)
+    unanswered_questions: list[str]
+
+
+class Claim(ClaimDraft):
+    claim_id: str
+    task_id: int
+
+
 class WorkerFinding(BaseModel):
     task_id: int
     task_title: str
-    report: str
+    claims: list[Claim]
+    evidence: list[Evidence]
+    issues: list[str]
+
+
+class ReportOutline(BaseModel):
+    summary_claim_ids: list[str] = Field(max_length=5)
+    ordered_claim_ids: list[str]
 
 
 class VerificationResult(BaseModel):
     verdict: Literal["ready", "needs_research", "incomplete"]
+    approved_claim_ids: list[str] = Field(description="Only claim IDs supported by the evidence and review")
     evidence_notes: str = Field(
         description="Checks performed, source URLs, corrections and remaining uncertainty"
     )

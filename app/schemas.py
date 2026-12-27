@@ -4,6 +4,7 @@ from pydantic import BaseModel, Field, model_validator
 
 
 class ResearchTask(BaseModel):
+    source_scope: Literal["web", "scholarly"] = Field(default="web", description="Use scholarly for tasks needing publication metadata; otherwise web")
     title: str = Field(description="Short research task title")
     objective: str = Field(description="Specific research objective")
     questions: list[str] = Field(
@@ -26,7 +27,7 @@ class Evidence(BaseModel):
     url: str
     title: str
     text: str
-    kind: Literal["search", "extract"]
+    kind: Literal["search", "extract", "metadata"]
     retrieved_at: str
     collector: str
     truncated: bool = False

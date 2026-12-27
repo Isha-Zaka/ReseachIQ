@@ -15,6 +15,7 @@ class ResearchState(TypedDict, total=False):
     review_evidence: list[Evidence]
     final_report: str
     report_status: str
+    scholarly_used: bool
 
 
 class WorkerState(TypedDict):

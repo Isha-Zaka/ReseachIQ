@@ -10,7 +10,7 @@ def task(name):
 
 
 class FakeWorker:
-    def __init__(self, registry): self.registry = registry
+    def __init__(self, registry, source_scope="web"): self.registry = registry
     def invoke(self, inputs, config):
         record = self.registry.add('https://example.org/docs', 'Example', 'The system supports versioned records.', 'extract')
         return {'structured_response': WorkerOutput(claims=[ClaimDraft(statement='The system supports versioned records.', references=[EvidenceReference(evidence_id=record.evidence_id, quote='supports versioned records')])], unanswered_questions=[])}

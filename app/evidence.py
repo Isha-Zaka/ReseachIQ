@@ -30,6 +30,7 @@ class EvidenceRegistry:
         self._records: dict[str, Evidence] = {}
         self._known_urls = set(known_urls)
         self._lock = Lock()
+        self._notes: list[str] = []
 
     def add(self, url: str, title: str, text: str, kind: str) -> Evidence:
         url = source_url(url)
@@ -50,6 +51,14 @@ class EvidenceRegistry:
     def knows(self, url: str) -> bool:
         with self._lock:
             return source_url(url) in self._known_urls
+
+    def note(self, text: str):
+        with self._lock:
+            self._notes.append(text)
+
+    def notes(self):
+        with self._lock:
+            return list(self._notes)
 
     def snapshot(self) -> list[Evidence]:
         with self._lock:

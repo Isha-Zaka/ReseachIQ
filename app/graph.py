@@ -27,6 +27,7 @@ def planner_node(state: ResearchState):
         "dispatched_count": len(plan.tasks),
         "verification_history": [],
         "review_evidence": [],
+        "scholarly_used": any(t.source_scope == "scholarly" for t in plan.tasks),
     }
 
 
@@ -47,7 +48,7 @@ def worker_node(state: WorkerState):
     task = state["task"]
     task_id = state["task_id"]
     registry = EvidenceRegistry(f"worker-{task_id}")
-    agent = create_research_agent(registry)
+    agent = create_research_agent(registry, task.source_scope)
 
     task_prompt = f"""
 Overall research objective (context only):
@@ -69,6 +70,7 @@ verbatim supporting quotes, and unanswered questions.
     if not isinstance(output, WorkerOutput):
         raise ValueError(f"Worker {task_id} returned no structured output.")
     finding = validate_worker_output(task_id, task.title, output, registry.snapshot())
+    finding.issues.extend(registry.notes())
     return {"findings": [finding]}
 
 
@@ -99,7 +101,8 @@ def verification_node(state: ResearchState):
     all_evidence = merge_evidence(findings, state["review_evidence"])
     registry = EvidenceRegistry(f"review-{len(state['verification_history'])+1}",
                                 known_urls=[e.url for e in all_evidence.values()])
-    agent = create_verification_agent(registry)
+    scope = "scholarly" if state.get("scholarly_used", False) or any(e.kind == "metadata" for e in all_evidence.values()) else "web"
+    agent = create_verification_agent(registry, scope)
     result = agent.invoke(
         {"messages": [{"role": "user", "content": research_context(state)}]},
         config={"recursion_limit": VERIFIER_RECURSION_LIMIT},
@@ -112,6 +115,8 @@ def verification_node(state: ResearchState):
     unknown = set(review.approved_claim_ids) - valid_ids
     data = review.model_dump()
     data["approved_claim_ids"] = approved
+    if registry.notes():
+        data["evidence_notes"] += "\nTool availability: " + "; ".join(registry.notes())
     if unknown or (review.verdict == "ready" and not approved):
         gaps = list(review.gaps)
         if unknown:
@@ -139,6 +144,7 @@ def follow_up_node(state: ResearchState):
     tasks = review.follow_up_tasks
     return {
         "round_tasks": tasks,
+        "scholarly_used": state.get("scholarly_used", False) or any(t.source_scope == "scholarly" for t in tasks),
         "revision_round": state["revision_round"] + 1,
         "dispatched_count": state["dispatched_count"] + len(tasks),
     }
